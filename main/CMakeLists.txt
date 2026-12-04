@@ -1,5 +1,7 @@
 set(srcs "main.c"
-         "gatt_svr.c")
+         "gatt_svr.c"
+         "zb_lamp.c")
 
 idf_component_register(SRCS "${srcs}"
-                       INCLUDE_DIRS ".")
+                       INCLUDE_DIRS "."
+                       PRIV_REQUIRES nvs_flash esp_driver_gpio esp_driver_uart ieee802154 bt esp_coex)

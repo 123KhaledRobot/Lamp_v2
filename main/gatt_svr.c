@@ -25,6 +25,7 @@
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 #include "bleprph.h"
+#include "zb_lamp.h"
 #include "services/ans/ble_svc_ans.h"
 
 /*** Maximum number of characteristics with the notify flag ***/
@@ -164,6 +165,9 @@ gatt_svc_access(uint16_t conn_handle, uint16_t attr_handle,
                                 sizeof(gatt_svr_chr_val),
                                 sizeof(gatt_svr_chr_val),
                                 &gatt_svr_chr_val, NULL);
+            if (rc == 0) {
+                zb_lamp_handle_ble_cmd(gatt_svr_chr_val);
+            }
             ble_gatts_chr_updated(attr_handle);
             MODLOG_DFLT(INFO, "Notification/Indication scheduled for "
                         "all subscribed peers.\n");
