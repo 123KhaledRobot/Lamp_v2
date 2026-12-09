@@ -31,6 +31,20 @@ Commands (`Send Message`, plain text):
 - `C` or `c`: cancel armed alarm (ACK: `OK CANCEL`)
 - `S` or `s`: check alarm status (ACK: `OK REM <seconds>s` or `OK IDLE`)
 
+## Tasker setup
+
+Profile: `Event -> Date/Time -> Alarm Changed` -> linked to a task (`Sync Lamp Alarm`):
+
+1. `System -> Test Next Alarm` (sets `%na_time_to_alarm_seconds`; use a negative *Minutes Difference* if you want the lamp on before the phone alarm)
+2. `BLE Tasker Plugin -> Disconnect` (*Continue Task After Error* checked)
+3. `Wait` (2-10s)
+4. `BLE Tasker Plugin -> Connect` (your ESP32-C6 BLE MAC + overridden UUIDs above)
+5. `Wait` (4-10s)
+6. `BLE Tasker Plugin -> Send Message`: `A%na_time_to_alarm_seconds` (`If %na_time_to_alarm_seconds > 0`)
+7. `BLE Tasker Plugin -> Send Message`: `C` (`If %na_time_to_alarm_seconds !Set`)
+8. `Wait` (1s)
+9. `BLE Tasker Plugin -> Disconnect`
+
 ## Files
 
 - `main/main.c`: initializes NVS, Zigbee, and NimBLE
@@ -39,6 +53,7 @@ Commands (`Send Message`, plain text):
 - `partitions.csv`: 4 MB layout with a 2 MB `factory` partition plus `zb_storage` and `zb_fct`
 - `sdkconfig.defaults`: NimBLE (Legacy 1M advertising), Zigbee coordinator (`CONFIG_ZB_ZCZR`), mbedTLS, and coexistence settings
 - `CMakeLists.txt`: normalizes Windows `IDF_PATH` with `file(TO_CMAKE_PATH ...)`
+- `state.md`: running summary of completed milestones and current config
 
 ## Build and flash
 
@@ -47,7 +62,7 @@ From an ESP-IDF v6.0 terminal:
 ```powershell
 idf.py set-target esp32c6
 idf.py build
-idf.py -p COM5 flash monitor
+idf.py -p PORT flash monitor
 ```
 
 ## Next

@@ -6,7 +6,7 @@ Current working state of the single-board ESP32-C6 Sunrise Lamp controller.
 
 - **Board:** ESP32-C6FH4 (4 MB embedded flash, USB-Serial/JTAG on `COM5`, OpenOCD `board/esp32c6-builtin.cfg`)
 - **SDK:** ESP-IDF v6.0, `espressif/esp-zigbee-lib` (1.6.8), `espressif/esp-zboss-lib` (1.6.4)
-- **Lamp:** IKEA commercial Zigbee bulb (paired on PAN `0x89bc`)
+- **Lamp:** IKEA commercial Zigbee bulb (paired to this coordinator)
 - **Client:** Samsung Galaxy A34 running Android Tasker + Stijn Overtoom's BLE Tasker Plugin (`nl.steinov.bletaskerplugin`)
 
 ## Completed & Verified
@@ -35,7 +35,7 @@ Current working state of the single-board ESP32-C6 Sunrise Lamp controller.
 
 ## Current BLE & Command Reference
 
-- **MAC:** `7C:2C:67:52:2D:CA`
+- **MAC:** `<ESP32_BLE_MAC>` (printed in boot log as `Bluetooth MAC`)
 - **Device Name:** `nimble-bleprph`
 - **Service UUID:** `59462f12-9543-9999-12c8-58b459a2712d`
 - **Characteristic UUID:** `33333333-2222-2222-1111-111100000000`
