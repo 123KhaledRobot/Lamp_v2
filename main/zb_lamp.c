@@ -1,9 +1,14 @@
+#include <ctype.h>
+#include <errno.h>
+#include <inttypes.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "ha/esp_zigbee_ha_standard.h"
@@ -17,6 +22,9 @@
 #define MAX_CHILDREN                10
 #define INSTALLCODE_POLICY_ENABLE   false
 #define HA_ONOFF_SWITCH_ENDPOINT    1
+#define MAX_ALARM_SECONDS           (7UL * 24UL * 3600UL)
+#define ALARM_ON_RETRY_COUNT        3
+#define ALARM_ON_RETRY_INTERVAL_MS  500
 
 #ifdef ESP_ZB_TRANSCEIVER_ALL_CHANNELS_MASK
 #define ZB_LAMP_CHANNEL_MASK        ESP_ZB_TRANSCEIVER_ALL_CHANNELS_MASK
@@ -54,6 +62,10 @@ typedef struct {
 
 static const char *TAG = "ZB_LAMP";
 static volatile bool s_zb_ready = false;
+
+static esp_timer_handle_t s_alarm_timer = NULL;
+static volatile bool s_alarm_armed = false;
+static int64_t s_alarm_fire_us = 0;
 
 static void bdb_start_top_level_commissioning_cb(uint8_t mode_mask)
 {
@@ -197,60 +209,197 @@ static void esp_zb_task(void *pvParameters)
     esp_zb_stack_main_loop();
 }
 
-static void zb_lamp_send_onoff(uint8_t cmd_id, const char *label)
+static void zb_lamp_send_onoff_locked(uint8_t cmd_id, const char *label)
 {
-    if (!s_zb_ready) {
-        ESP_LOGW(TAG, "Zigbee stack not ready yet; ignoring %s", label);
-        return;
-    }
     esp_zb_zcl_on_off_cmd_t cmd_req = {
         .zcl_basic_cmd.src_endpoint = HA_ONOFF_SWITCH_ENDPOINT,
         .address_mode = ESP_ZB_APS_ADDR_MODE_DST_ADDR_ENDP_NOT_PRESENT,
         .on_off_cmd_id = cmd_id,
     };
-    esp_zb_lock_acquire(portMAX_DELAY);
     esp_zb_zcl_on_off_cmd_req(&cmd_req);
-    esp_zb_lock_release();
     ESP_LOGI(TAG, "Sent Zigbee On/Off command: %s", label);
 }
 
-static void zb_lamp_permit_join(uint8_t duration_s)
+static bool zb_lamp_send_onoff(uint8_t cmd_id, const char *label)
+{
+    if (!s_zb_ready) {
+        ESP_LOGW(TAG, "Zigbee stack not ready yet; ignoring %s", label);
+        return false;
+    }
+    esp_zb_lock_acquire(portMAX_DELAY);
+    zb_lamp_send_onoff_locked(cmd_id, label);
+    esp_zb_lock_release();
+    return true;
+}
+
+static void alarm_retry_on_cb(uint8_t remaining_tries)
+{
+    if (!s_zb_ready || remaining_tries == 0) {
+        return;
+    }
+    zb_lamp_send_onoff_locked(ESP_ZB_ZCL_CMD_ON_OFF_ON_ID, "ALARM ON");
+    if (remaining_tries > 1) {
+        esp_zb_scheduler_alarm(alarm_retry_on_cb, remaining_tries - 1, ALARM_ON_RETRY_INTERVAL_MS);
+    }
+}
+
+static void alarm_timer_cb(void *arg)
+{
+    s_alarm_armed = false;
+    s_alarm_fire_us = 0;
+    ESP_LOGI(TAG, "Sunrise alarm timer fired! Sending Zigbee ON (%dx)", ALARM_ON_RETRY_COUNT);
+    if (!s_zb_ready) {
+        ESP_LOGE(TAG, "Zigbee stack not ready when alarm fired");
+        return;
+    }
+    esp_zb_lock_acquire(portMAX_DELAY);
+    alarm_retry_on_cb(ALARM_ON_RETRY_COUNT);
+    esp_zb_lock_release();
+}
+
+static void zb_lamp_cancel_alarm(void)
+{
+    if (s_alarm_timer && s_alarm_armed) {
+        esp_timer_stop(s_alarm_timer);
+    }
+    s_alarm_armed = false;
+    s_alarm_fire_us = 0;
+    ESP_LOGI(TAG, "Alarm cancelled");
+}
+
+static esp_err_t zb_lamp_arm_alarm(uint32_t delay_sec)
+{
+    if (!s_alarm_timer) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (delay_sec == 0) {
+        zb_lamp_cancel_alarm();
+        return ESP_OK;
+    }
+    if (delay_sec > MAX_ALARM_SECONDS) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_alarm_armed) {
+        esp_timer_stop(s_alarm_timer);
+    }
+    uint64_t delay_us = (uint64_t)delay_sec * 1000000ULL;
+    esp_err_t err = esp_timer_start_once(s_alarm_timer, delay_us);
+    if (err == ESP_OK) {
+        s_alarm_fire_us = esp_timer_get_time() + (int64_t)delay_us;
+        s_alarm_armed = true;
+        ESP_LOGI(TAG, "Alarm armed for %" PRIu32 " seconds", delay_sec);
+    } else {
+        s_alarm_armed = false;
+        s_alarm_fire_us = 0;
+        ESP_LOGE(TAG, "Failed to start alarm timer: %s", esp_err_to_name(err));
+    }
+    return err;
+}
+
+static bool zb_lamp_permit_join(uint8_t duration_s)
 {
     if (!s_zb_ready) {
         ESP_LOGW(TAG, "Zigbee stack not ready yet; ignoring permit join");
-        return;
+        return false;
     }
     esp_zb_lock_acquire(portMAX_DELAY);
     esp_err_t err = esp_zb_bdb_open_network(duration_s);
     esp_zb_lock_release();
     ESP_LOGI(TAG, "Permit join (%us): %s", duration_s, esp_err_to_name(err));
+    return err == ESP_OK;
 }
 
-void zb_lamp_handle_ble_cmd(uint8_t cmd)
+static void set_resp(char *resp, size_t resp_size, const char *msg)
 {
-    switch (cmd) {
-    case '1':
-        zb_lamp_send_onoff(ESP_ZB_ZCL_CMD_ON_OFF_ON_ID, "ON");
-        break;
-    case '0':
-        zb_lamp_send_onoff(ESP_ZB_ZCL_CMD_ON_OFF_OFF_ID, "OFF");
-        break;
-    case 't':
-    case 'T':
-        zb_lamp_send_onoff(ESP_ZB_ZCL_CMD_ON_OFF_TOGGLE_ID, "TOGGLE");
-        break;
-    case 'j':
-    case 'J':
-        zb_lamp_permit_join(180);
-        break;
-    default:
-        ESP_LOGW(TAG, "Unknown BLE cmd: 0x%02x ('%c')", cmd, (cmd >= 32 && cmd < 127) ? cmd : '.');
-        break;
+    if (resp && resp_size > 0) {
+        snprintf(resp, resp_size, "%s", msg);
+    }
+}
+
+void zb_lamp_handle_ble_cmd(const char *cmd, char *resp, size_t resp_size)
+{
+    if (!cmd) {
+        set_resp(resp, resp_size, "ERR EMPTY");
+        return;
+    }
+
+    while (*cmd && isspace((unsigned char)*cmd)) {
+        cmd++;
+    }
+
+    char clean[32];
+    size_t len = strnlen(cmd, sizeof(clean) - 1);
+    while (len > 0 && isspace((unsigned char)cmd[len - 1])) {
+        len--;
+    }
+    memcpy(clean, cmd, len);
+    clean[len] = '\0';
+
+    if (len == 0) {
+        set_resp(resp, resp_size, "ERR EMPTY");
+        return;
+    }
+
+    ESP_LOGI(TAG, "BLE cmd: '%s'", clean);
+
+    if (strcmp(clean, "1") == 0) {
+        set_resp(resp, resp_size,
+                 zb_lamp_send_onoff(ESP_ZB_ZCL_CMD_ON_OFF_ON_ID, "ON") ? "OK ON" : "ERR ZB_NOT_READY");
+    } else if (strcmp(clean, "0") == 0) {
+        set_resp(resp, resp_size,
+                 zb_lamp_send_onoff(ESP_ZB_ZCL_CMD_ON_OFF_OFF_ID, "OFF") ? "OK OFF" : "ERR ZB_NOT_READY");
+    } else if (strcasecmp(clean, "t") == 0) {
+        set_resp(resp, resp_size,
+                 zb_lamp_send_onoff(ESP_ZB_ZCL_CMD_ON_OFF_TOGGLE_ID, "TOGGLE") ? "OK TOGGLE" : "ERR ZB_NOT_READY");
+    } else if (strcasecmp(clean, "j") == 0) {
+        set_resp(resp, resp_size,
+                 zb_lamp_permit_join(180) ? "OK JOIN 180s" : "ERR ZB_NOT_READY");
+    } else if (strcasecmp(clean, "c") == 0) {
+        zb_lamp_cancel_alarm();
+        set_resp(resp, resp_size, "OK CANCEL");
+    } else if (strcasecmp(clean, "s") == 0) {
+        if (s_alarm_armed) {
+            int64_t rem_us = s_alarm_fire_us - esp_timer_get_time();
+            uint32_t rem_s = (rem_us > 0) ? (uint32_t)((rem_us + 500000LL) / 1000000LL) : 0;
+            if (resp && resp_size > 0) {
+                snprintf(resp, resp_size, "OK REM %" PRIu32 "s", rem_s);
+            }
+        } else {
+            set_resp(resp, resp_size, "OK IDLE");
+        }
+    } else if ((clean[0] == 'A' || clean[0] == 'a') && isdigit((unsigned char)clean[1])) {
+        errno = 0;
+        char *endptr = NULL;
+        unsigned long sec = strtoul(&clean[1], &endptr, 10);
+        if (errno != 0 || *endptr != '\0' || sec > MAX_ALARM_SECONDS) {
+            ESP_LOGW(TAG, "Invalid alarm seconds in '%s'", clean);
+            set_resp(resp, resp_size, "ERR BAD_TIME");
+            return;
+        }
+        esp_err_t err = zb_lamp_arm_alarm((uint32_t)sec);
+        if (err == ESP_OK) {
+            if (sec == 0) {
+                set_resp(resp, resp_size, "OK CANCEL");
+            } else if (resp && resp_size > 0) {
+                snprintf(resp, resp_size, "OK ARM %lus", sec);
+            }
+        } else {
+            set_resp(resp, resp_size, "ERR TIMER");
+        }
+    } else {
+        ESP_LOGW(TAG, "Unknown BLE cmd: '%s'", clean);
+        set_resp(resp, resp_size, "ERR UNKNOWN");
     }
 }
 
 esp_err_t zb_lamp_init(void)
 {
+    const esp_timer_create_args_t timer_args = {
+        .callback = alarm_timer_cb,
+        .name = "zb_lamp_alarm",
+    };
+    ESP_RETURN_ON_ERROR(esp_timer_create(&timer_args, &s_alarm_timer), TAG, "esp_timer_create failed");
+
     esp_zb_platform_config_t config = {
         .radio_config = ESP_ZB_DEFAULT_RADIO_CONFIG(),
         .host_config = ESP_ZB_DEFAULT_HOST_CONFIG(),

@@ -35,8 +35,10 @@ static const ble_uuid128_t gatt_svr_svc_uuid =
     BLE_UUID128_INIT(0x2d, 0x71, 0xa2, 0x59, 0xb4, 0x58, 0xc8, 0x12,
                      0x99, 0x99, 0x43, 0x95, 0x12, 0x2f, 0x46, 0x59);
 
-/* A characteristic that can be subscribed to */
-static uint8_t gatt_svr_chr_val;
+/* A characteristic that can be subscribed to (commands in, ASCII ACK out) */
+#define GATT_CHR_MAX_LEN 32
+static char gatt_svr_chr_val[GATT_CHR_MAX_LEN] = "OK IDLE";
+static uint16_t gatt_svr_chr_val_len = 7;
 static uint16_t gatt_svr_chr_val_handle;
 static const ble_uuid128_t gatt_svr_chr_uuid =
     BLE_UUID128_INIT(0x00, 0x00, 0x00, 0x00, 0x11, 0x11, 0x11, 0x11,
@@ -68,7 +70,7 @@ static const struct ble_gatt_svc_def gatt_svr_svcs[] = {
                 BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_WRITE_ENC |
                 BLE_GATT_CHR_F_NOTIFY | BLE_GATT_CHR_F_INDICATE,
 #else
-                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_NOTIFY | BLE_GATT_CHR_F_INDICATE,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP | BLE_GATT_CHR_F_NOTIFY | BLE_GATT_CHR_F_INDICATE,
 #endif
                 .val_handle = &gatt_svr_chr_val_handle,
                 .descriptors = (struct ble_gatt_dsc_def[])
@@ -145,8 +147,8 @@ gatt_svc_access(uint16_t conn_handle, uint16_t attr_handle,
         uuid = ctxt->chr->uuid;
         if (attr_handle == gatt_svr_chr_val_handle) {
             rc = os_mbuf_append(ctxt->om,
-                                &gatt_svr_chr_val,
-                                sizeof(gatt_svr_chr_val));
+                                gatt_svr_chr_val,
+                                gatt_svr_chr_val_len);
             return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
         }
         goto unknown;
@@ -161,16 +163,19 @@ gatt_svc_access(uint16_t conn_handle, uint16_t attr_handle,
         }
         uuid = ctxt->chr->uuid;
         if (attr_handle == gatt_svr_chr_val_handle) {
+            char rx_buf[GATT_CHR_MAX_LEN] = {0};
+            uint16_t rx_len = 0;
             rc = gatt_svr_write(ctxt->om,
-                                sizeof(gatt_svr_chr_val),
-                                sizeof(gatt_svr_chr_val),
-                                &gatt_svr_chr_val, NULL);
+                                1,
+                                sizeof(rx_buf) - 1,
+                                rx_buf, &rx_len);
             if (rc == 0) {
-                zb_lamp_handle_ble_cmd(gatt_svr_chr_val);
+                rx_buf[rx_len] = '\0';
+                zb_lamp_handle_ble_cmd(rx_buf, gatt_svr_chr_val, sizeof(gatt_svr_chr_val));
+                gatt_svr_chr_val_len = (uint16_t)strnlen(gatt_svr_chr_val, sizeof(gatt_svr_chr_val));
+                ble_gatts_chr_updated(attr_handle);
+                MODLOG_DFLT(INFO, "ACK queued: %s\n", gatt_svr_chr_val);
             }
-            ble_gatts_chr_updated(attr_handle);
-            MODLOG_DFLT(INFO, "Notification/Indication scheduled for "
-                        "all subscribed peers.\n");
             return rc;
         }
         goto unknown;
@@ -187,7 +192,7 @@ gatt_svc_access(uint16_t conn_handle, uint16_t attr_handle,
         if (ble_uuid_cmp(uuid, &gatt_svr_dsc_uuid.u) == 0) {
             rc = os_mbuf_append(ctxt->om,
                                 &gatt_svr_dsc_val,
-                                sizeof(gatt_svr_chr_val));
+                                sizeof(gatt_svr_dsc_val));
             return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
         }
         goto unknown;
